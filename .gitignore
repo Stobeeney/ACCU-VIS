@@ -20,3 +20,5 @@ ui/.vercel/
 
 # Local self-signed HTTPS certs
 ui/certs/
+.vercel
+.env*

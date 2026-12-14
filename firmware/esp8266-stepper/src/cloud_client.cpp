@@ -32,25 +32,31 @@
 #include "cloud_ca.h"
 #endif
 
+#if !RAIL_CLOUD_FALLBACK_AP
 #if !defined(STA_SSID) || !defined(STA_PASSWORD) || !defined(RAIL_ID) || !defined(RAIL_SECRET)
 #error "Cloud mode needs STA_SSID, STA_PASSWORD, RAIL_ID and RAIL_SECRET in include/secrets.h (see secrets.h.example)"
+#endif
 #endif
 
 namespace {
 
 #if CLOUD_TLS
-BearSSL::WiFiClientSecure client;
-BearSSL::X509List trustAnchors(CLOUD_CA_PEM);
+BearSSL::WiFiClientSecure *client = nullptr;
+BearSSL::X509List *trustAnchors = nullptr;
 const unsigned long CLOCK_VALID_AFTER = 1700000000UL;   // any real date after Nov 2023
 #else
-WiFiClient client;
+WiFiClient *client = nullptr;
 #endif
 
 enum NetState : uint8_t { NS_IDLE, NS_WAITING };
 
 NetState ns = NS_IDLE;
-HttpResponse resp;
-bool disabled = false;            // placeholder secrets: refuse to run
+HttpResponse *resp = nullptr;
+char *reqBuf = nullptr;
+static const size_t REQ_BUF_CAP = 1100;
+char activeRailId[65] = "";
+char activeRailSecret[65] = "";
+bool disabled = true;             // stays off until cloudBegin() activates cloud mode
 unsigned long nextPollAt = 0;
 unsigned long reqStartedAt = 0;
 unsigned long lastOkSync = 0;
@@ -196,7 +202,7 @@ void execCommand(uint32_t seq, const char *type, JsonObjectConst p) {
 void fail(unsigned long now, const char *why) {
   failCount++;
   Serial.printf("[cloud] sync failed: %s (retry in %lu ms)\n", why, failBackoffMs);
-  client.stop();
+  if (client) client->stop();
   ns = NS_IDLE;
   nextPollAt = now + failBackoffMs;
   failBackoffMs = min(failBackoffMs * 2, 15000UL);
@@ -211,24 +217,25 @@ bool clockOk() {
 }
 
 bool connectServer() {
-  client.stop();
+  if (!client) return false;
+  client->stop();
 #if CLOUD_TLS
   if (!clockOk()) { logLine("waiting for the clock (NTP) before connecting"); return false; }
-  client.setTrustAnchors(&trustAnchors);
-  client.setX509Time(time(nullptr));
+  client->setTrustAnchors(trustAnchors);
+  client->setX509Time(time(nullptr));
 #endif
-  client.setTimeout(CLOUD_CONNECT_TIMEOUT_MS);
-  if (!client.connect(CLOUD_HOST, CLOUD_PORT)) {
+  client->setTimeout(CLOUD_CONNECT_TIMEOUT_MS);
+  if (!client->connect(CLOUD_HOST, CLOUD_PORT)) {
 #if CLOUD_TLS
     char err[96];
-    client.getLastSSLError(err, sizeof(err));
+    client->getLastSSLError(err, sizeof(err));
     Serial.printf("[cloud] connect failed: %s\n", err[0] ? err : "no TLS error (network?)");
 #else
     logLine("connect failed");
 #endif
     return false;
   }
-  client.setNoDelay(true);
+  client->setNoDelay(true);
   Serial.printf("[cloud] connected (free heap %u bytes)\n", (unsigned)ESP.getFreeHeap());
   return true;
 }
@@ -265,12 +272,13 @@ size_t buildRequest(char *out, size_t cap) {
                    "Content-Type: application/json\r\n"
                    "Content-Length: %u\r\n"
                    "Connection: keep-alive\r\n\r\n%s",
-                   CLOUD_HOST, RAIL_ID, RAIL_SECRET, (unsigned)blen, body);
+                   CLOUD_HOST, activeRailId, activeRailSecret, (unsigned)blen, body);
   return (n > 0 && (size_t)n < cap) ? (size_t)n : 0;
 }
 
 void startRequest(unsigned long now) {
-  if (!client.connected()) {
+  if (!client || !resp || !reqBuf) return;
+  if (!client->connected()) {
 #if CLOUD_TLS
     // A TLS handshake takes seconds on this chip and would freeze the stepper mid-move, so a
     // dropped connection during motion is treated as a lost link: stop first, then reconnect.
@@ -278,29 +286,29 @@ void startRequest(unsigned long now) {
 #endif
     if (!connectServer()) { fail(now, "could not connect"); return; }
   }
-  static char req[1100];
-  size_t n = buildRequest(req, sizeof(req));
+  size_t n = buildRequest(reqBuf, REQ_BUF_CAP);
   if (n == 0) { fail(now, "request too large"); return; }
-  if (client.write((const uint8_t *)req, n) != n) { fail(now, "write failed"); return; }
-  resp.reset();
+  if (client->write((const uint8_t *)reqBuf, n) != n) { fail(now, "write failed"); return; }
+  resp->reset();
   reqStartedAt = now;
   ns = NS_WAITING;
 }
 
 void onResponse(unsigned long now) {
-  if (resp.status == 401) { fail(now, "unauthorized: check RAIL_ID / RAIL_SECRET"); return; }
-  if (resp.status != 200) {
+  if (!resp || !client) return;
+  if (resp->status == 401) { fail(now, "unauthorized: check RAIL_ID / RAIL_SECRET"); return; }
+  if (resp->status != 200) {
     char why[40];
-    snprintf(why, sizeof(why), "HTTP %d", resp.status);
+    snprintf(why, sizeof(why), "HTTP %d", resp->status);
     fail(now, why);
     return;
   }
 
   StaticJsonDocument<1024> doc;
-  DeserializationError err = deserializeJson(doc, resp.body, resp.bodyLen);
+  DeserializationError err = deserializeJson(doc, resp->body, resp->bodyLen);
   if (err || !(doc["ok"] | false)) { fail(now, "bad JSON from server"); return; }
 
-  if (!resp.keepAlive) client.stop();
+  if (!resp->keepAlive) client->stop();
 
   bool newArmed = doc["armed"] | false;
   bool newLatched = doc["stop_latched"] | false;
@@ -332,18 +340,19 @@ void onResponse(unsigned long now) {
 }
 
 void readResponse(unsigned long now) {
+  if (!client || !resp) return;
   int budget = 256;                // never hog loop(): the stepper needs it
-  while (budget-- > 0 && client.available()) {
-    int c = client.read();
+  while (budget-- > 0 && client->available()) {
+    int c = client->read();
     if (c < 0) break;
-    resp.feed((char)c);
-    if (resp.done() || resp.failed()) break;
+    resp->feed((char)c);
+    if (resp->done() || resp->failed()) break;
   }
-  if (resp.done()) { onResponse(now); return; }
-  if (resp.failed()) { fail(now, "malformed HTTP response"); return; }
-  if (!client.connected() && !client.available()) {
-    resp.onClose();
-    if (resp.done()) { onResponse(now); return; }
+  if (resp->done()) { onResponse(now); return; }
+  if (resp->failed()) { fail(now, "malformed HTTP response"); return; }
+  if (!client->connected() && !client->available()) {
+    resp->onClose();
+    if (resp->done()) { onResponse(now); return; }
     fail(now, "connection closed early");
     return;
   }
@@ -352,9 +361,13 @@ void readResponse(unsigned long now) {
 
 void selfTestReport(const char *line) { Serial.println(line); }
 
+bool isPlaceholder(const char *s, const char *placeholder) {
+  return !s || s[0] == '\0' || strcmp(s, placeholder) == 0;
+}
+
 }  // namespace
 
-void cloudBegin() {
+bool cloudBegin(const char *ssid, const char *password, const char *railId, const char *railSecret) {
   Serial.println("Cloud relay mode.");
 
 #if RAIL_HTTP_SELFTEST
@@ -363,43 +376,76 @@ void cloudBegin() {
   Serial.println(failures == 0 ? "  parser OK" : "  PARSER FAILED -- do not use the cloud mode");
 #endif
 
-  if (strcmp(STA_SSID, "YourRouterName") == 0 || strcmp(RAIL_SECRET, "paste-the-secret-here") == 0) {
-    Serial.println("secrets.h still has placeholder values (STA_SSID / RAIL_SECRET). Cloud mode is OFF.");
+  if (isPlaceholder(ssid, "YourRouterName") || isPlaceholder(railSecret, "paste-the-secret-here") || !railId || !railId[0]) {
+    Serial.println("WiFi SSID or RAIL_SECRET not configured yet. Falling back to setup AP.");
     disabled = true;
-    return;
+    return false;
   }
+
+  strncpy(activeRailId, railId, sizeof(activeRailId) - 1);
+  activeRailId[sizeof(activeRailId) - 1] = '\0';
+  strncpy(activeRailSecret, railSecret, sizeof(activeRailSecret) - 1);
+  activeRailSecret[sizeof(activeRailSecret) - 1] = '\0';
 
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
-  WiFi.begin(STA_SSID, STA_PASSWORD);
-  Serial.printf("Joining WiFi '%s'", STA_SSID);
+  WiFi.begin(ssid, password ? password : "");
+  Serial.printf("Joining WiFi '%s'", ssid);
   unsigned long t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) {
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < WIFI_JOIN_TIMEOUT_MS) {
     delay(250);
+    yield();
     Serial.print(".");
+    if (digitalRead(WIFI_SETUP_BTN_PIN) == LOW) {
+      Serial.println("\nSetup button pressed during WiFi join -- switching to AP/Setup mode.");
+      WiFi.disconnect(true);
+      disabled = true;
+      return false;
+    }
   }
   Serial.println();
   if (WiFi.status() == WL_CONNECTED) {
     Serial.print("WiFi OK, IP ");
     Serial.println(WiFi.localIP());
   } else {
+#if RAIL_CLOUD_FALLBACK_AP
+    Serial.println("WiFi not reached within timeout -- falling back to AccuVis-Rail AP / Setup mode.");
+    WiFi.disconnect(true);
+    disabled = true;
+    return false;
+#else
     Serial.println("WiFi not joined yet; will keep trying in the background.");
+#endif
   }
+
+  // Allocate cloud networking objects only when cloud mode is actually active,
+  // so fallback AP mode keeps all heap for the local HTTPS + WiFi setup servers.
+#if CLOUD_TLS
+  client = new BearSSL::WiFiClientSecure();
+  trustAnchors = new BearSSL::X509List(CLOUD_CA_PEM);
+#else
+  client = new WiFiClient();
+#endif
+  resp = new HttpResponse();
+  reqBuf = new char[REQ_BUF_CAP];
+  disabled = false;
 
 #if CLOUD_TLS
   configTime(0, 0, "pool.ntp.org", "time.google.com");     // needed to check the certificate dates
   t0 = millis();
   while (!clockOk() && millis() - t0 < 15000) {
     delay(250);
+    yield();
     Serial.print("~");
   }
   Serial.println(clockOk() ? "\nClock synced." : "\nClock not synced yet; HTTPS waits for it.");
 #endif
 
-  Serial.printf("Server: %s://%s:%d  rail id: %s\n", CLOUD_TLS ? "https" : "http", CLOUD_HOST, CLOUD_PORT, RAIL_ID);
+  Serial.printf("Server: %s://%s:%d  rail id: %s\n", CLOUD_TLS ? "https" : "http", CLOUD_HOST, CLOUD_PORT, activeRailId);
   Serial.println("Not calibrated: place the carriage at the 40cm mark, arm it on the website, then calibrate.");
   nextPollAt = millis() + 500;
+  return true;
 }
 
 void cloudTick() {
@@ -420,7 +466,7 @@ void cloudTick() {
 
 #else  // !RAIL_MODE_CLOUD
 
-void cloudBegin() {}
+bool cloudBegin(const char *, const char *, const char *, const char *) { return false; }
 void cloudTick() {}
 
 #endif

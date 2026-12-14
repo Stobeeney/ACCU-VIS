@@ -157,6 +157,14 @@
 #define CLOUD_MIN_POLL_MS         250
 #define CLOUD_MAX_POLL_MS       60000
 
+// Auto-fallback to the rail's own AP ("AccuVis-Rail") + WiFi setup portal
+// (http://192.168.4.1 and https://192.168.4.1) when router WiFi cannot be
+// joined at boot, or when the NodeMCU FLASH button (GPIO0) is held.
+#define RAIL_CLOUD_FALLBACK_AP    1
+#define WIFI_JOIN_TIMEOUT_MS  15000
+#define WIFI_SETUP_BTN_PIN        0     // GPIO0 = NodeMCU onboard FLASH button (active LOW)
+#define WIFI_SETUP_HOLD_MS     3000     // hold 3s while running to reboot into AP / WiFi setup
+
 #define FW_VERSION "cloud-0.4"
 
 // 1 = at boot, run the HTTP parser's built-in checks and print PASS/FAIL on the serial monitor.

@@ -40,5 +40,7 @@ const char *railStopReason();
 void railClearStopReason();
 
 // ---- cloud relay client (cloud_client.cpp); no-ops unless RAIL_MODE_CLOUD ----
-void cloudBegin();
+// Returns true if WiFi joined and cloud mode is active; false if caller should
+// fall back to local AP / WiFi setup mode.
+bool cloudBegin(const char *ssid, const char *password, const char *railId, const char *railSecret);
 void cloudTick();
